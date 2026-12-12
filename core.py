@@ -5,6 +5,8 @@ import io
 import json
 import re
 import sqlite3
+import secrets
+import base64
 from contextlib import contextmanager
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -38,6 +40,12 @@ CREATE TABLE IF NOT EXISTS audit (
  actor TEXT NOT NULL, before_data TEXT NOT NULL, after_data TEXT NOT NULL, errors TEXT NOT NULL,
  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS users (
+ username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('ingest','reviewer','approver','admin')), active INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE IF NOT EXISTS approvals (
+ id INTEGER PRIMARY KEY, record_id INTEGER NOT NULL REFERENCES records(id), proposed_by TEXT NOT NULL, approved_by TEXT, status TEXT NOT NULL CHECK(status IN ('pending','approved','rejected')), proposed_data TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, decided_at TEXT
+);
 '''
 
 
@@ -58,6 +66,33 @@ def initialize(path):
         db.executescript(SCHEMA)
         db.execute('PRAGMA journal_mode=WAL')
 
+def create_user(path, username, password, role):
+    if role not in ('ingest','reviewer','approver','admin') or not username or not password:
+        raise ValueError('Invalid user or role')
+    salt = secrets.token_bytes(16)
+    digest = 'scrypt$' + base64.b64encode(salt).decode() + '$' + base64.b64encode(hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)).decode()
+    with connect(path) as db:
+        db.execute('INSERT INTO users(username,password_hash,role) VALUES(?,?,?)', (username, digest, role))
+
+def authenticate(path, username, password):
+    with connect(path) as db:
+        user = db.execute('SELECT username,role,password_hash FROM users WHERE username=? AND active=1', (username,)).fetchone()
+    valid = False
+    if user and user['password_hash'].startswith('scrypt$'):
+        _, salt, expected = user['password_hash'].split('$')
+        actual = base64.b64encode(hashlib.scrypt(password.encode(), salt=base64.b64decode(salt), n=16384, r=8, p=1)).decode()
+        valid = secrets.compare_digest(expected, actual)
+    elif user:  # legacy hashes remain readable until the account password is rotated
+        valid = secrets.compare_digest(user['password_hash'], hashlib.sha256(password.encode()).hexdigest())
+    if user and valid:
+        if not user['password_hash'].startswith('scrypt$'):
+            salt = secrets.token_bytes(16)
+            upgraded = 'scrypt$' + base64.b64encode(salt).decode() + '$' + base64.b64encode(hashlib.scrypt(password.encode(), salt=salt, n=16384, r=8, p=1)).decode()
+            with connect(path) as db:
+                db.execute('UPDATE users SET password_hash=? WHERE username=?', (upgraded, username))
+        return {'username': user['username'], 'role': user['role']}
+    return None
+
 
 def normalize(data):
     row = {field: str(data.get(field) or '').strip() for field in FIELDS}
@@ -66,12 +101,14 @@ def normalize(data):
     return row
 
 
-def validate(db, row):
+def validate(db, row, seen=None, exclude_record_id=None):
     errors = {}
     if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', row['transaction_id']):
         errors['transaction_id'] = 'Missing or invalid transaction ID'
-    elif db.execute('SELECT 1 FROM transactions WHERE transaction_id=?', (row['transaction_id'],)).fetchone():
+    elif row['transaction_id'] in (seen or set()) or db.execute('SELECT 1 FROM transactions WHERE transaction_id=? AND record_id != COALESCE(?, record_id)', (row['transaction_id'], exclude_record_id)).fetchone():
         errors['transaction_id'] = 'Duplicate transaction ID'
+    elif db.execute('SELECT 1 FROM transactions WHERE transaction_date=? AND ifsc=? AND currency=? AND amount=? AND record_id != COALESCE(?, record_id)', tuple(row[f] for f in ('transaction_date','ifsc','currency','amount')) + (exclude_record_id,)).fetchone():
+        errors['_possible_duplicate'] = 'Possible duplicate: identical date, IFSC, currency and amount'
     try:
         if date.fromisoformat(row['transaction_date']).isoformat() != row['transaction_date']:
             raise ValueError()
@@ -131,9 +168,17 @@ def ingest(path, name, content):
             return {'file_id': prior['id'], 'duplicate': True}
         file_id = db.execute('INSERT INTO files(name,digest,row_count) VALUES(?,?,?)', (Path(name).name[:200], digest, len(rows))).lastrowid
         accepted = pending = 0
+        seen_ids = set()
+        seen_details = set()
         for number, raw in enumerate(rows, start=2):
             row = normalize(raw)
-            errors = validate(db, row)
+            errors = validate(db, row, seen_ids)
+            detail = tuple(row[f] for f in ('transaction_date','ifsc','currency','amount'))
+            if detail in seen_details:
+                errors['_possible_duplicate'] = 'Possible duplicate: identical date, IFSC, currency and amount'
+            if not errors.get('transaction_id'):
+                seen_ids.add(row['transaction_id'])
+                seen_details.add(detail)
             if None in raw or any(raw.get(f) is None for f in FIELDS):
                 errors['_row'] = 'CSV column count mismatch; review full record'
             original = {str(k) if k is not None else '_extra_columns': v for k, v in raw.items()}
@@ -148,7 +193,7 @@ def ingest(path, name, content):
         return {'file_id': file_id, 'accepted': accepted, 'pending': pending, 'duplicate': False}
 
 
-def resolve(path, record_id, data, version, actor='demo-reviewer'):
+def resolve(path, record_id, data, version, actor='reviewer'):
     if not isinstance(data, dict) or set(data) != set(FIELDS):
         raise ValueError('All five record fields must be supplied')
     row = normalize(data)
@@ -159,26 +204,58 @@ def resolve(path, record_id, data, version, actor='demo-reviewer'):
             raise LookupError('Record not found')
         if record['status'] != 'pending' or record['version'] != version:
             raise RuntimeError('Record changed; reload before reviewing')
-        errors = validate(db, row)
-        status = 'pending' if errors else 'resolved'
+        errors = validate(db, row, exclude_record_id=record_id)
+        blocking_errors = {k:v for k,v in errors.items() if k != '_possible_duplicate'}
+        status = 'pending'
         db.execute('UPDATE records SET current=?,errors=?,status=?,version=version+1,resolved_at=CASE WHEN ?=\'resolved\' THEN CURRENT_TIMESTAMP ELSE NULL END WHERE id=?',
                    (json.dumps(row),json.dumps(errors),status,status,record_id))
         db.execute('INSERT INTO audit(record_id,action,actor,before_data,after_data,errors) VALUES(?,?,?,?,?,?)',
                    (record_id,'resubmit_failed' if errors else 'resolved',actor,record['current'],json.dumps(row),json.dumps(errors)))
-        if not errors:
-            insert_transaction(db, row, record_id)
+        if not blocking_errors:
+            db.execute('INSERT INTO approvals(record_id,proposed_by,status,proposed_data) VALUES(?,?,?,?)', (record_id, actor, 'pending', json.dumps(row)))
         return {'status': status, 'errors': errors, 'version': version+1}
 
+def approve(path, record_id, version, actor):
+    with connect(path) as db:
+        db.execute('BEGIN IMMEDIATE')
+        proposal = db.execute("SELECT * FROM approvals WHERE record_id=? AND status='pending' ORDER BY id DESC LIMIT 1", (record_id,)).fetchone()
+        record = db.execute('SELECT * FROM records WHERE id=?', (record_id,)).fetchone()
+        if not proposal or not record or record['version'] != version or proposal['proposed_by'] == actor:
+            raise RuntimeError('Approval is invalid, stale, or requires a different reviewer')
+        row = json.loads(proposal['proposed_data'])
+        errors = validate(db, row, exclude_record_id=record_id)
+        errors.pop('_possible_duplicate', None)
+        if errors:
+            raise ValueError('Proposed record is no longer valid')
+        db.execute("UPDATE approvals SET status='approved',approved_by=?,decided_at=CURRENT_TIMESTAMP WHERE id=?", (actor, proposal['id']))
+        db.execute("UPDATE records SET current=?,errors='{}',status='resolved',version=version+1,resolved_at=CURRENT_TIMESTAMP WHERE id=?", (json.dumps(row), record_id))
+        insert_transaction(db, row, record_id)
+        db.execute('INSERT INTO audit(record_id,action,actor,before_data,after_data,errors) VALUES(?,?,?,?,?,?)', (record_id,'approved',actor,record['current'],json.dumps(row),'{}'))
+        return {'status':'resolved','version':version+1}
 
-def records(path, status='pending'):
+def dismiss(path, record_id, version, actor):
+    with connect(path) as db:
+        db.execute('BEGIN IMMEDIATE')
+        proposal = db.execute("SELECT * FROM approvals WHERE record_id=? AND status='pending' ORDER BY id DESC LIMIT 1", (record_id,)).fetchone()
+        record = db.execute('SELECT * FROM records WHERE id=?', (record_id,)).fetchone()
+        if not proposal or not record or record['version'] != version or proposal['proposed_by'] == actor:
+            raise RuntimeError('Dismissal is invalid, stale, or requires a different reviewer')
+        db.execute("UPDATE approvals SET status='rejected',approved_by=?,decided_at=CURRENT_TIMESTAMP WHERE id=?", (actor, proposal['id']))
+        db.execute('UPDATE records SET version=version+1 WHERE id=?', (record_id,))
+        db.execute('INSERT INTO audit(record_id,action,actor,before_data,after_data,errors) VALUES(?,?,?,?,?,?)', (record_id,'dismissed',actor,record['current'],record['current'],record['errors']))
+        return {'status':'dismissed','version':version+1}
+
+
+def records(path, status='pending', limit=100, offset=0):
+    limit = max(1, min(int(limit), 500)); offset = max(0, int(offset))
     with connect(path) as db:
         result = []
-        query = 'SELECT r.*,f.name AS file_name FROM records r JOIN files f ON r.file_id=f.id'
+        query = "SELECT r.*,f.name AS file_name,(SELECT status FROM approvals a WHERE a.record_id=r.id ORDER BY a.id DESC LIMIT 1) AS approval_status FROM records r JOIN files f ON r.file_id=f.id"
         args = ()
         if status != 'all':
             query += ' WHERE r.status=?'
             args = (status,)
-        for raw in db.execute(query+' ORDER BY r.id DESC LIMIT 500', args):
+        for raw in db.execute(query+' ORDER BY r.id DESC LIMIT ? OFFSET ?', args + (limit, offset)):
             row = dict(raw)
             for key in ('original','current','errors','original_errors'):
                 row[key] = json.loads(row[key])
